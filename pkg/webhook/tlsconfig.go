@@ -29,6 +29,13 @@ var (
 
 const apiServerTLSProfileTimeout = 10 * time.Second
 
+// TLSProfileOverrides marks TLS profile fields supplied by flags, so the watcher ignores changes to them.
+type TLSProfileOverrides struct {
+	MinVersion   configv1.TLSProtocolVersion
+	CipherSuites bool
+	Groups       bool
+}
+
 // ResolveTLSConfig merges settings by precedence: flags, the APIServer TLS
 // profile, then Gatekeeper's defaults.
 func ResolveTLSConfig(
@@ -90,10 +97,7 @@ func ResolveTLSConfig(
 		log.Info("Some APIServer TLS values are not supported and will be ignored", "values", unsupported)
 	}
 
-	resolvedConfig := &tls.Config{}
-	tlsOpt(resolvedConfig)
-
-	if len(spec.Ciphers) > 0 && resolvedConfig.MinVersion >= tls.VersionTLS13 {
+	if len(spec.Ciphers) > 0 && minVersionAtLeastTLS13(spec) {
 		log.Info("TLS cipher suites are ignored for TLS 1.3 and newer", "cipherSuites", spec.Ciphers)
 	}
 
@@ -125,15 +129,18 @@ func splitTLSGroups(groups string) []configv1.TLSGroup {
 	return parsed
 }
 
-// SetupAPIServerTLSWatcher restarts the process when the APIServer cipher suites or TLS groups change.
+// SetupAPIServerTLSWatcher restarts the process when APIServer profile fields used by Gatekeeper change.
 func SetupAPIServerTLSWatcher(
-	mgr ctrl.Manager, initialProfile configv1.TLSProfileSpec, onChange func(oldProfile, currentProfile configv1.TLSProfileSpec),
+	mgr ctrl.Manager,
+	initialProfile configv1.TLSProfileSpec,
+	overrides TLSProfileOverrides,
+	onChange func(oldProfile, currentProfile configv1.TLSProfileSpec),
 ) error {
 	watcher := &openshifttls.SecurityProfileWatcher{
 		Client:                mgr.GetClient(),
 		InitialTLSProfileSpec: initialProfile,
 		OnProfileChange: func(_ context.Context, oldProfile, currentProfile configv1.TLSProfileSpec) {
-			if profileChanged(oldProfile, currentProfile) {
+			if profileChanged(oldProfile, currentProfile, overrides) {
 				onChange(oldProfile, currentProfile)
 			}
 		},
@@ -142,21 +149,37 @@ func SetupAPIServerTLSWatcher(
 	return watcher.SetupWithManager(mgr)
 }
 
-// profileChanged reports whether the TLS ciphers or groups changed. The minimum version is not watched
-// because it always comes from --tls-min-version.
-func profileChanged(oldProfile, currentProfile configv1.TLSProfileSpec) bool {
-	return !slices.Equal(oldProfile.Ciphers, currentProfile.Ciphers) ||
-		!slices.Equal(oldProfile.Groups, currentProfile.Groups)
+// profileChanged reports whether APIServer fields used by Gatekeeper changed enough to require a restart.
+func profileChanged(oldProfile, currentProfile configv1.TLSProfileSpec, overrides TLSProfileOverrides) bool {
+	effectiveMinVersion := currentProfile.MinTLSVersion
+	if overrides.MinVersion != "" {
+		effectiveMinVersion = overrides.MinVersion
+	}
+	if effectiveMinVersion == "" {
+		effectiveMinVersion = configv1.VersionTLS13
+	}
+
+	return (overrides.MinVersion == "" && oldProfile.MinTLSVersion != currentProfile.MinTLSVersion) ||
+		(!overrides.CipherSuites && !minVersionAtLeastTLS13(configv1.TLSProfileSpec{MinTLSVersion: effectiveMinVersion}) && !slices.Equal(oldProfile.Ciphers, currentProfile.Ciphers)) ||
+		(!overrides.Groups && !slices.Equal(oldProfile.Groups, currentProfile.Groups))
+}
+
+func minVersionAtLeastTLS13(profile configv1.TLSProfileSpec) bool {
+	tlsOpt, _ := openshifttls.NewTLSConfigFromProfile(profile)
+	resolvedConfig := &tls.Config{MinVersion: tls.VersionTLS12}
+	tlsOpt(resolvedConfig)
+
+	return resolvedConfig.MinVersion >= tls.VersionTLS13
 }
 
 func readAPIServerTLSProfile(
 	ctx context.Context, cfg *rest.Config, scheme *runtime.Scheme,
 ) (profile configv1.TLSProfileSpec, watchable bool) {
-	cfg = rest.CopyConfig(cfg)
-	// Bounds RESTMapper discovery, which runs without the fetch context.
-	cfg.Timeout = apiServerTLSProfileTimeout
+	// Static mapping for APIServer keeps the lookup inside fetchCtx.
+	mapper := meta.NewDefaultRESTMapper(nil)
+	mapper.Add(configv1.GroupVersion.WithKind("APIServer"), meta.RESTScopeRoot)
 
-	apiServerClient, err := client.New(cfg, client.Options{Scheme: scheme})
+	apiServerClient, err := client.New(cfg, client.Options{Scheme: scheme, Mapper: mapper})
 	if err != nil {
 		log.Error(err, "Failed to create a client for the APIServer resource")
 

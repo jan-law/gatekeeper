@@ -67,6 +67,7 @@ import (
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/watch"
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/webhook"
 	configv1 "github.com/openshift/api/config/v1"
+	libgocrypto "github.com/openshift/library-go/pkg/crypto"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -297,16 +298,42 @@ func innerMain() int {
 		return 1
 	}
 
+	shutdownWithGracePeriod := func() {
+		setupLog.Info(fmt.Sprintf("Shutting Down, waiting for %ds", *shutdownDelay))
+		go func() {
+			time.Sleep(time.Duration(*shutdownDelay) * time.Second)
+			setupLog.Info("Shutdown grace period finished")
+			cancel()
+		}()
+	}
+
 	if len(webhooks) > 0 && watchAPIServer {
 		onTLSProfileChange := func(_, _ configv1.TLSProfileSpec) {
 			setupLog.Info("The APIServer TLS profile changed; shutting down so the pod restarts with the new settings")
 
 			// Stagger replica restarts so the webhook keeps serving while pods cycle.
-			time.Sleep(time.Duration(utilrand.Intn(30)) * time.Second)
-			cancel()
+			go func() {
+				time.Sleep(time.Duration(utilrand.Intn(30)) * time.Second)
+				shutdownWithGracePeriod()
+			}()
 		}
 
-		if err := webhook.SetupAPIServerTLSWatcher(mgr, initialTLSProfile, onTLSProfileChange); err != nil {
+		var minVersion configv1.TLSProtocolVersion
+		if *webhook.TLSMinVersion != "" {
+			minVersionID, err := webhook.ParseTLSVersion(*webhook.TLSMinVersion)
+			if err != nil {
+				setupLog.Error(err, "unable to parse TLS profile override")
+				return 1
+			}
+			minVersion = configv1.TLSProtocolVersion(libgocrypto.TLSVersionToNameOrDie(minVersionID))
+		}
+
+		overrides := webhook.TLSProfileOverrides{
+			MinVersion:   minVersion,
+			CipherSuites: *webhook.TLSCipherSuites != "",
+			Groups:       *webhook.TLSGroups != "",
+		}
+		if err := webhook.SetupAPIServerTLSWatcher(mgr, initialTLSProfile, overrides, onTLSProfileChange); err != nil {
 			setupLog.Info("Unable to watch the APIServer TLS profile; using the resolved TLS settings", "error", err)
 		}
 	}
@@ -384,12 +411,7 @@ func innerMain() int {
 	signal.Notify(c, []os.Signal{os.Interrupt, syscall.SIGTERM}...)
 	go func() {
 		<-c
-		setupLog.Info(fmt.Sprintf("Shutting Down, waiting for %ds", *shutdownDelay))
-		go func() {
-			time.Sleep(time.Duration(*shutdownDelay) * time.Second)
-			setupLog.Info("Shutdown grace period finished")
-			cancel()
-		}()
+		shutdownWithGracePeriod()
 		<-c
 		setupLog.Info("Second signal received, killing now")
 		os.Exit(1) // second signal. Exit directly.
